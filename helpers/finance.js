@@ -203,6 +203,14 @@ function weekKey(now = new Date()) {
   return start.toISOString().slice(0, 10);
 }
 
+function payoutEligibility(participant) {
+  if (participant.isCompanyOwned) return { eligible: false, reason: "Company-owned accounts cannot request partner payouts." };
+  if (participant.isSuspended) return { eligible: false, reason: "Account is suspended." };
+  if (participant.approvalStatus !== "approved") return { eligible: false, reason: "Account is not approved." };
+  if (!participant.payoutsEnabled) return { eligible: false, reason: "Payout requests are disabled by admin." };
+  return { eligible: true, reason: "" };
+}
+
 async function reservePayout(models, kind, participantId, body, actor, payoutType = "early_request") {
   const Model = kind === "store" ? models.Store : models.Driver;
   const currency = String(body.currency || "").toUpperCase();
@@ -221,7 +229,8 @@ async function reservePayout(models, kind, participantId, body, actor, payoutTyp
           (requested !== null && minorUnits(existing.amount) !== requested)) throw fail("Request key already used.", 409);
       return existing;
     }
-    if (!participant.payoutsEnabled || participant.approvalStatus !== "approved") throw fail("Payouts are not enabled for this account.", 409);
+    const eligibility = payoutEligibility(participant);
+    if (!eligibility.eligible) throw fail(`Payouts are not enabled for this account. ${eligibility.reason}`, 409);
     const finance = await participantFinance(models, kind, participantId, session);
     const available = minorUnits(finance.balances.find((balance) => balance.currency === currency).available);
     const value = requested ?? available;
@@ -267,4 +276,4 @@ async function updatePayout(models, payoutId, body, actorId) {
 }
 
 module.exports = { CATEGORIES, PERIOD_DAYS, fail, minorUnits, allocation, validateFees, completed, syncSource,
-  clearSyncKey, reconcileFinance, summarizeEntries, balanceFromEntries, participantFinance, reservePayout, updatePayout, weekKey };
+  clearSyncKey, reconcileFinance, summarizeEntries, balanceFromEntries, participantFinance, payoutEligibility, reservePayout, updatePayout, weekKey };

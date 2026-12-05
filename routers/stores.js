@@ -8,6 +8,7 @@ const { summarizeStoreOrder, buildStoreOrderSummary } = require("../helpers/stor
 const { reconcileUnassignedPickupStores } = require("../helpers/fulfillment-routing");
 const { inventoryEnabled, notifyStoreMutation } = require("../helpers/store-inventory");
 const finance = require("../helpers/finance");
+const accountManagement = require("../helpers/account-management");
 const { reviewSettings } = require("../helpers/reviews");
 const { operatorScope, operatorGet } = require("../helpers/operator-read");
 router.use(require("./store-inventory"));
@@ -69,7 +70,7 @@ const parsePointFromBody = (body) => {
 
 router.get(`/`, async (req, res) => {
   const { Store } = req.dbModels;
-  const stores = await Store.find(req.auth?.isAdmin ? {} : { approvalStatus: "approved" }).sort({ name: 1 });
+  const stores = await Store.find(req.auth?.isAdmin ? {} : { approvalStatus: "approved", isSuspended: { $ne: true } }).sort({ name: 1 });
 
   if (!stores) {
     return res.status(500).json({ success: false });
@@ -149,39 +150,28 @@ router.post("/admin/company-stores", requireAdmin, async (req, res) => {
     const { Store, User } = req.dbModels;
     const normalizedEmail = String(email).trim().toLowerCase();
 
-    let user = await User.findOne({ email: normalizedEmail });
-    if (user) {
-      user.isStoreOwner = true;
-      user.storeOwnerApprovalStatus = "approved";
-    } else {
-      user = new User({
-        name,
-        email: normalizedEmail,
-        passwordHash: bcrypt.hashSync(password, 10),
-        phone,
-        isStoreOwner: true,
-        storeOwnerApprovalStatus: "approved",
-        isEmailVerified: true,
+    const saved = await Store.db.transaction(async (session) => {
+      let user = await User.findOne({ email: normalizedEmail }).session(session);
+      if (user) {
+        user.isStoreOwner = true;
+        user.storeOwnerApprovalStatus = "approved";
+      } else {
+        user = new User({
+          name, email: normalizedEmail, passwordHash: bcrypt.hashSync(password, 10), phone,
+          isStoreOwner: true, storeOwnerApprovalStatus: "approved", isEmailVerified: true,
+        });
+      }
+      await user.save({ session });
+      const store = new Store({
+        name, address, logo: logo ?? "", owner: user._id, phone, email: normalizedEmail,
+        location: parsedPoint.value, isCompanyOwned: true, approvalStatus: "approved",
+        isVerified: true, approvedAt: new Date(), approvedBy: req.auth.userId,
       });
-    }
-    await user.save();
-
-    const store = new Store({
-      name,
-      address,
-      logo: logo ?? "",
-      owner: user._id,
-      phone,
-      email: normalizedEmail,
-      location: parsedPoint.value,
-      isCompanyOwned: true,
-      approvalStatus: "approved",
-      isVerified: true,
-      approvedAt: new Date(),
-      approvedBy: req.auth.userId,
+      await store.save({ session });
+      await req.dbModels.AccountAudit.create([{ kind: "store", account: store._id, actor: req.auth.userId,
+        action: "create", before: {}, after: accountManagement.snapshot(store) }], { session });
+      return store;
     });
-
-    const saved = await store.save();
     const notificationWarnings = await notifyStoreMutation({
       models: req.dbModels, storeIds: [saved._id], title: "Store profile created by Admin",
       body: `Admin created the ${saved.name} store profile.`,
@@ -544,7 +534,8 @@ router.get("/admin/payouts/eligible-weekly", requireAdmin, async (req, res) => {
     const models = req.dbModels;
     const { Store } = models;
 
-    const approvedStores = await Store.find({ approvalStatus: "approved" }).lean();
+    const approvedStores = await Store.find({ approvalStatus: "approved", payoutsEnabled: true,
+      isCompanyOwned: { $ne: true }, isSuspended: { $ne: true } }).lean();
     const eligible = [];
 
     for (const store of approvedStores) {
@@ -714,7 +705,7 @@ router.put("/:id/:action(approve|deny|recover)", requireAdmin, async (req, res) 
     }
 
     let targetDb = requestedDatabaseName;
-    let { Store, User } = getModelsForDb(targetDb);
+    let { Store } = getModelsForDb(targetDb);
     let store = await Store.findById(req.params.id);
 
     // Fallback across allowed databases if not found in requested DB
@@ -726,7 +717,6 @@ router.put("/:id/:action(approve|deny|recover)", requireAdmin, async (req, res) 
         if (found) {
           targetDb = dbName;
           Store = models.Store;
-          User = models.User;
           store = found;
           break;
         }
@@ -738,17 +728,7 @@ router.put("/:id/:action(approve|deny|recover)", requireAdmin, async (req, res) 
     }
 
     const action = req.params.action;
-    const update = action === "approve"
-      ? { approvalStatus: "approved", isVerified: true, approvedAt: new Date(), approvedBy: req.auth.userId }
-      : { approvalStatus: action === "deny" ? "denied" : "pending", isVerified: false, approvedAt: null, approvedBy: null };
-
-    store = await Store.findByIdAndUpdate(store._id, { $set: update }, { new: true });
-
-    if (store.owner) {
-      await User.findByIdAndUpdate(store.owner, {
-        $set: { isStoreOwner: true, storeOwnerApprovalStatus: update.approvalStatus }
-      });
-    }
+    store = await accountManagement.change(getModelsForDb(targetDb), "store", store._id, req.auth.userId, action, req.body);
 
     return res.json({
       success: true,
@@ -758,7 +738,7 @@ router.put("/:id/:action(approve|deny|recover)", requireAdmin, async (req, res) 
     });
   } catch (error) {
     console.error("Store owner access update error:", error);
-    return res.status(500).json({ success: false, message: "Unable to update store owner access right now." });
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to update store owner access right now." });
   }
 });
 

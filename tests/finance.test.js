@@ -178,6 +178,32 @@ test("payout retries are idempotent and finalized/disabled/insufficient requests
   await assert.rejects(() => finance.updatePayout(f.models, first._id, { status: "paid", reference: "ref", confirmedTransferred: true }, "admin"), /finalized/);
 });
 
+test("payout eligibility blocks company-owned, suspended, unapproved and disabled accounts", async () => {
+  for (const [changes, reason] of [
+    [{ isCompanyOwned: true }, /Company-owned/],
+    [{ isSuspended: true }, /suspended/],
+    [{ approvalStatus: "pending" }, /not approved/],
+    [{ approvalStatus: "denied" }, /not approved/],
+    [{ payoutsEnabled: false }, /disabled/],
+  ]) {
+    const f = fixture();
+    Object.assign(f.participant, changes);
+    assert.match(finance.payoutEligibility(f.participant).reason, reason);
+    await assert.rejects(() => finance.reservePayout(f.models, "store", "store1",
+      { amount: 10, currency: "ETB", requestKey: "new-request" }, {}), reason);
+  }
+  assert.deepEqual(finance.payoutEligibility(fixture().participant), { eligible: true, reason: "" });
+});
+
+test("an existing payout retry remains idempotent after eligibility changes", async () => {
+  const f = fixture();
+  const body = { amount: 10, currency: "ETB", requestKey: "retry-request" };
+  const payout = await finance.reservePayout(f.models, "store", "store1", body, {});
+  f.participant.isCompanyOwned = true;
+  assert.equal((await finance.reservePayout(f.models, "store", "store1", body, {}))._id, payout._id);
+  assert.equal(f.payouts.length, 1);
+});
+
 test("a confirmed manual transfer records an actual reference, actor and processed date", async () => {
   const f = fixture();
   const payout = await finance.reservePayout(f.models, "store", "store1", { amount: 10, currency: "ETB", requestKey: "manual-transfer" }, {}, "manual");
@@ -259,8 +285,10 @@ test("weekly queues reserve store balances, preserve currency and remain pending
   f.models.SiteSetting = {
     findOne: () => query({ financeImportedAt: new Date() }), updateOne: async () => {},
   };
-  f.models.Store.find = () => query([{ _id: f.participant._id }]);
-  f.models.Driver.find = () => query([]);
+  const expectedFilter = { approvalStatus: "approved", payoutsEnabled: true,
+    isCompanyOwned: { $ne: true }, isSuspended: { $ne: true } };
+  f.models.Store.find = (filter) => { assert.deepEqual(filter, expectedFilter); return query([{ _id: f.participant._id }]); };
+  f.models.Driver.find = (filter) => { assert.deepEqual(filter, expectedFilter); return query([]); };
   f.models.Payout.exists = (filter) => query(f.payouts.find((payout) => payout.requestKey === filter.requestKey) || null);
   const emptySources = { find: () => ({ lean: () => ({ cursor: async function* () {} }) }) };
   f.models.Order = emptySources;
@@ -287,6 +315,24 @@ function route(path, method) {
 function response() {
   return { statusCode: 200, status(value) { this.statusCode = value; return this; }, json(value) { this.body = value; return this; } };
 }
+
+test("admin account directory exposes distinct suspension and payout eligibility", async () => {
+  const res = response();
+  await route("/admin/accounts", "get")({
+    dbModels: {
+      Store: { find: () => query([{ _id: "store1", name: "Store", approvalStatus: "approved",
+        isCompanyOwned: true, payoutsEnabled: true, owner: { name: "Owner" } }]) },
+      Driver: { find: () => query([{ _id: "driver1", name: "Driver", approvalStatus: "approved",
+        isSuspended: true, payoutsEnabled: true, user: { name: "Driver owner" } }]) },
+    },
+  }, res);
+  assert.equal(res.body.length, 2);
+  assert.equal(res.body[0].payoutsEnabled, true);
+  assert.match(res.body[0].payoutEligibility.reason, /Company-owned/);
+  assert.equal(res.body[1].approvalStatus, "approved");
+  assert.equal(res.body[1].isSuspended, true);
+  assert.match(res.body[1].payoutEligibility.reason, /suspended/);
+});
 
 test("income endpoints reject other accounts and unauthenticated callers", async () => {
   const action = route("/accounts/:kind/:accountId", "get");

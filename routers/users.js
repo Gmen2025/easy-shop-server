@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const { getFrontendBaseUrl, sendMailSafe } = require("../helpers/mailer");
 const { sendPushToUser } = require("../helpers/push-notify");
 const { deleteAccount } = require("../helpers/account-deletion");
+const accountManagement = require("../helpers/account-management");
 const mongoose = require("mongoose");
 
 const getUserModel = (req) => req.dbModels.User;
@@ -1704,68 +1705,38 @@ router.post("/admin/assign-role", async (req, res) => {
       return res.status(404).json({ success: false, message: "No user found with that email address." });
     }
 
-    if (roleType === "store_owner" || roleType === "storeowner") {
-      user.isStoreOwner = true;
-      user.storeOwnerApprovalStatus = "approved";
-      await user.save();
-
-      const { Store } = req.dbModels;
-      const store = await Store.findOneAndUpdate(
-        { owner: user._id },
-        {
-          $set: {
-            name: user.name || "Store",
-            email: user.email,
-            phone: user.phone || "",
-            address: user.street || "Pending setup",
-            approvalStatus: "approved",
-          },
-          $setOnInsert: { owner: user._id, isVerified: false, isOpen: true },
-        },
-        { new: true, upsert: true, setDefaultsOnInsert: true }
-      );
-
-      return res.status(200).json({
-        success: true,
-        message: `${user.name || user.email} was assigned the store owner role.`,
-        user: {
-          _id: user._id,
-          name: user.name,
-          email: user.email,
-          phone: user.phone,
-          isStoreOwner: true,
-          storeOwnerApprovalStatus: "approved",
-        },
-        storeId: store._id,
-      });
-    }
-
-    const { Driver } = req.dbModels;
-    user.isDriver = true;
-    user.role = "driver";
-    await user.save();
-
-    const driver = await Driver.findOneAndUpdate(
-      { user: user._id },
-      {
-        $set: { name: user.name, email: user.email, phone: user.phone, approvalStatus: "approved" },
-        $setOnInsert: { user: user._id, isAvailable: false },
-      },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    );
-
+    const kind = roleType === "driver" ? "driver" : "store";
+    const Model = kind === "store" ? req.dbModels.Store : req.dbModels.Driver;
+    const link = kind === "store" ? "owner" : "user";
+    const participant = await Model.db.transaction(async (session) => {
+      const current = await Model.findOne({ [link]: user._id }).session(session);
+      const before = current ? accountManagement.snapshot(current) : null;
+      if (kind === "store") {
+        user.isStoreOwner = true;
+        user.storeOwnerApprovalStatus = "approved";
+      } else {
+        user.isDriver = true;
+        user.role = "driver";
+      }
+      await user.save({ session });
+      const fields = kind === "store"
+        ? { name: user.name || "Store", email: user.email, phone: user.phone || "", address: user.street || "Pending setup" }
+        : { name: user.name, email: user.email, phone: user.phone };
+      const updated = await Model.findOneAndUpdate({ [link]: user._id }, {
+        $set: { ...fields, approvalStatus: "approved", approvedAt: new Date(), approvedBy: req.auth.userId },
+        $setOnInsert: { [link]: user._id, ...(kind === "store" ? { isVerified: false, isOpen: true } : { isAvailable: false }) },
+        $inc: { financeVersion: 1 },
+      }, { new: true, upsert: true, setDefaultsOnInsert: true, session });
+      await req.dbModels.AccountAudit.create([{ kind, account: updated._id, actor: req.auth.userId,
+        action: "assign-role", before: before || {}, after: accountManagement.snapshot(updated) }], { session });
+      return updated;
+    });
     return res.status(200).json({
       success: true,
-      message: `${user.name || user.email} was assigned the driver role.`,
-      user: {
-        _id: user._id,
-        name: user.name,
-        email: user.email,
-        phone: user.phone,
-        isDriver: user.isDriver,
-        role: user.role,
-      },
-      driverId: driver._id,
+      message: `${user.name || user.email} was assigned the ${kind === "store" ? "store owner" : "driver"} role.`,
+      user: { _id: user._id, name: user.name, email: user.email, phone: user.phone,
+        ...(kind === "store" ? { isStoreOwner: true, storeOwnerApprovalStatus: "approved" } : { isDriver: true, role: user.role }) },
+      [kind === "store" ? "storeId" : "driverId"]: participant._id,
     });
   } catch (error) {
     console.error("Admin role assignment error:", error);

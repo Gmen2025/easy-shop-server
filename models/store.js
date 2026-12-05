@@ -40,6 +40,10 @@ const storeSchema = new mongoose.Schema({
   closeHour: { type: String, default: "" },
   isVerified: { type: Boolean, default: false },
   isOpen: { type: Boolean, default: true },
+  isSuspended: { type: Boolean, default: false },
+  suspensionReason: { type: String, default: "", select: false },
+  suspendedAt: { type: Date, default: null },
+  suspendedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
   // true for company-run fulfillment locations created directly by an admin (not a partner-owned store).
   isCompanyOwned: { type: Boolean, default: false },
   financeFees: { type: mongoose.Schema.Types.Mixed, default: {} },

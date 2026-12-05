@@ -22,6 +22,7 @@ const { notificationSchema } = require('../models/notification');
 const { financeEntrySchema } = require('../models/finance-entry');
 const { financialWorkspaceSchema } = require('../models/financial-workspace');
 const { participantWalletTransactionSchema } = require('../models/participant-wallet-transaction');
+const { accountAuditSchema } = require('../models/account-audit');
 
 const DEFAULT_DB_NAME = process.env.DEFAULT_DB_NAME || 'E_Shopping';
 const DEFAULT_ALLOWED_DBS = ['E_Shopping', 'E_Shopping_2', 'E_ShopUSA', 'E_ShoppingUSA'];
@@ -119,6 +120,7 @@ function getModelsForDb(dbName) {
     Review: db.models.Review || db.model('Review', reviewSchema),
     Payout: db.models.Payout || db.model('Payout', payoutSchema),
     FinanceEntry: db.models.FinanceEntry || db.model('FinanceEntry', financeEntrySchema),
+    AccountAudit: db.models.AccountAudit || db.model('AccountAudit', accountAuditSchema),
     FinancialWorkspace: db.models.FinancialWorkspace || db.model('FinancialWorkspace', financialWorkspaceSchema),
     ParticipantWalletTransaction: db.models.ParticipantWalletTransaction || db.model('ParticipantWalletTransaction', participantWalletTransactionSchema),
     CustomerFinancialWorkspace: db.models.CustomerFinancialWorkspace || db.model('CustomerFinancialWorkspace', financialWorkspaceSchema),

@@ -37,7 +37,8 @@ async function queueWeekly(models, now = new Date()) {
   await finance.reconcileFinance(models);
   const payouts = [];
   for (const [kind, Model] of [["store", models.Store], ["driver", models.Driver]]) {
-    const participants = await Model.find({ approvalStatus: "approved", payoutsEnabled: true }).select("_id").lean();
+    const participants = await Model.find({ approvalStatus: "approved", payoutsEnabled: true,
+      isCompanyOwned: { $ne: true }, isSuspended: { $ne: true } }).select("_id").lean();
     for (const participant of participants) {
       for (const currency of ["ETB", "USD"]) {
         const requestKey = `weekly:${finance.weekKey(now)}:${kind}:${participant._id}:${currency}`;

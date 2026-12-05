@@ -10,6 +10,7 @@ const activeScope = {
 
 function selectFallbackStore(stores, order, defaultStoreId) {
   let candidates = stores.filter((store) =>
+    !store.isSuspended &&
     (store.isCompanyOwned || String(store._id) === String(defaultStoreId)) &&
     !(order.fallbackStoreAttempts || []).some((id) => String(id) === String(store._id)));
   if (order.storefrontId) {

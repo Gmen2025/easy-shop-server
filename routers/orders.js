@@ -1074,13 +1074,14 @@ router.post(`/`, async (req, res) => {
       });
     }
 
-    validatedStore = await Store.findById(requestedStoreId).select("_id");
+    validatedStore = await Store.findById(requestedStoreId).select("_id isSuspended");
     if (!validatedStore) {
       return res.status(400).json({
         success: false,
         message: "Store not found.",
       });
     }
+    if (validatedStore.isSuspended) return res.status(409).json({ success: false, message: "This store is suspended." });
   }
 
   let validatedDriver = null;
@@ -1215,11 +1216,6 @@ router.post(`/`, async (req, res) => {
   }
   const deliveryPlan = deliveryPlanResult.value;
 
-  const orderItemsIDSResolved = inventoryManaged ? [] : await Promise.all(req.body.orderItems.map(async (item) => {
-    const orderItem = await new OrderItem({ quantity: item.quantity, product: item.product }).save();
-    return orderItem._id;
-  }));
-
   const totalPrice = Number(itemsSubtotal) + Number(deliveryPlan.deliveryFee || 0);
 
   const incomingPaymentMeta =
@@ -1251,7 +1247,7 @@ router.post(`/`, async (req, res) => {
 
   // Create a new Order document with the resolved OrderItem IDs
   const order = new Order({
-    orderItems: orderItemsIDSResolved,
+    orderItems: [],
     shippingAddress1: req.body.shippingAddress1,
     shippingAddress2: req.body.shippingAddress2,
     city: req.body.city,
@@ -1319,8 +1315,27 @@ router.post(`/`, async (req, res) => {
       console.error("Checkout inventory reservation failed:", error.message);
       return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to reserve inventory. No order was created." });
     }
-  } else {
+  } else if (!resolvedStoreId) {
+    order.orderItems = await Promise.all(req.body.orderItems.map(async (item) =>
+      (await new OrderItem({ quantity: item.quantity, product: item.product }).save())._id));
     ord = await order.save();
+  } else {
+    try {
+      ord = await Order.db.transaction(async (session) => {
+        const locked = await Store.updateOne({ _id: resolvedStoreId, isSuspended: { $ne: true } },
+          { $inc: { inventoryVersion: 1 } }, { session });
+        if (locked.modifiedCount !== 1) throw Object.assign(new Error("The assigned store is suspended or unavailable."), { status: 409 });
+        order.orderItems = [];
+        for (const item of req.body.orderItems) {
+          const savedItem = await new OrderItem({ quantity: item.quantity, product: item.product }).save({ session });
+          order.orderItems.push(savedItem._id);
+        }
+        return order.save({ session });
+      });
+    } catch (error) {
+      console.error("Checkout store verification failed:", error.message);
+      return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to verify the assigned store." });
+    }
   }
 
   // Handle the case where the order could not be created

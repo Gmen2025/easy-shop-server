@@ -555,7 +555,7 @@ async function prepare(models, groupId, user, databaseName, body) {
           customerLocation: delivery.address.location, storefrontId: delivery.storefrontId, session,
         });
         if (!allowed.some((store) => id(store) === delivery.store._id)) throw conflict("This pickup no longer belongs to an available storefront branch. Refresh the quote.");
-        const selected = await models.Store.updateOne({ _id: delivery.storefrontId, approvalStatus: "approved", depositBlocked: { $ne: true } },
+        const selected = await models.Store.updateOne({ _id: delivery.storefrontId, approvalStatus: "approved", isSuspended: { $ne: true }, depositBlocked: { $ne: true } },
           { $inc: { inventoryVersion: 1 } }, { session });
         if (selected.modifiedCount !== 1) throw conflict("The selected storefront is no longer approved.");
       }

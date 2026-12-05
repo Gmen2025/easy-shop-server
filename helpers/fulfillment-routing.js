@@ -64,12 +64,12 @@ function rankByDistance(candidates, coordinates) {
 }
 
 async function resolvePickupStore(Store, { customerLocation, preferredStoreId, excludedStoreIds = [] } = {}) {
-  const stores = await Store.find({ approvalStatus: "approved", isOpen: { $ne: false }, depositBlocked: { $ne: true } }).lean();
+  const stores = await Store.find({ approvalStatus: "approved", isOpen: { $ne: false }, isSuspended: { $ne: true }, depositBlocked: { $ne: true } }).lean();
   return selectPickupStore(stores.filter((store) => !excludedStoreIds.some((id) => String(id) === String(store._id))), { customerLocation, preferredStoreId });
 }
 
 function selectPickupStore(stores, { customerLocation, preferredStoreId } = {}) {
-  stores = stores.filter((store) => !store.depositBlocked);
+  stores = stores.filter((store) => !store.depositBlocked && !store.isSuspended);
   const preferred = stores.find((store) => String(store._id) === String(preferredStoreId));
   const coordinates = getCoordinates(customerLocation) || getCoordinates(preferred?.location);
   const partners = rankByDistance(stores.filter((store) => !store.isCompanyOwned), coordinates)
@@ -84,7 +84,7 @@ function selectPickupStore(stores, { customerLocation, preferredStoreId } = {}) 
 }
 
 async function reconcileUnassignedPickupStores({ Store, Order }) {
-  const stores = await Store.find({ approvalStatus: "approved", isOpen: { $ne: false }, depositBlocked: { $ne: true } }).lean();
+  const stores = await Store.find({ approvalStatus: "approved", isOpen: { $ne: false }, isSuspended: { $ne: true }, depositBlocked: { $ne: true } }).lean();
   if (!stores.length) return 0;
   const scope = {
     inventoryManaged: { $ne: true },
@@ -115,7 +115,7 @@ async function reconcileUnassignedPickupStores({ Store, Order }) {
 
 function isCompanyFulfillableProduct(product, companyLocation, radiusMeters = STORE_RADIUS_METERS) {
   const store = product.store;
-  if (!store || store.isCompanyOwned || store.isOpen === false || store.depositBlocked ||
+  if (!store || store.isCompanyOwned || store.isOpen === false || store.isSuspended || store.depositBlocked ||
     (store.approvalStatus && store.approvalStatus !== "approved")) return true;
   return distanceMeters(getCoordinates(companyLocation), getCoordinates(store.location)) > radiusMeters;
 }

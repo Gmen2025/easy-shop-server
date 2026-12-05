@@ -180,18 +180,18 @@ function productResponse(product, inventory, storeId, notificationWarnings = [])
 }
 
 router.get("/directory", endpoint(async (req, res) => {
-  const stores = await req.dbModels.Store.find({ approvalStatus: "approved", isOpen: { $ne: false } }).sort({ name: 1 }).lean();
+  const stores = await req.dbModels.Store.find({ approvalStatus: "approved", isOpen: { $ne: false }, isSuspended: { $ne: true } }).sort({ name: 1 }).lean();
   res.json(stores.map(publicStore));
 }));
 
 router.get("/directory/:id/products", endpoint(async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) throw conflict("Invalid store ID.");
   if (!await inventoryEnabled(req.dbModels)) throw conflict("Store shopping is not enabled yet.");
-  const store = await req.dbModels.Store.findOne({ _id: req.params.id, approvalStatus: "approved", isOpen: { $ne: false } }).lean();
+  const store = await req.dbModels.Store.findOne({ _id: req.params.id, approvalStatus: "approved", isOpen: { $ne: false }, isSuspended: { $ne: true } }).lean();
   if (!store) throw Object.assign(new Error("Storefront not found."), { status: 404 });
   const root = store.parentStore || store._id;
   const branches = await req.dbModels.Store.find({
-    approvalStatus: "approved", isOpen: { $ne: false }, $or: [{ _id: root }, { parentStore: root }],
+    approvalStatus: "approved", isOpen: { $ne: false }, isSuspended: { $ne: true }, $or: [{ _id: root }, { parentStore: root }],
   }).lean();
   const rows = await req.dbModels.StoreInventory.find({ store: { $in: branches.map((branch) => branch._id) } })
     .populate({ path: "product", populate: { path: "category" } }).lean();

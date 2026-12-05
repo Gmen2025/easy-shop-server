@@ -6,6 +6,7 @@ const { notifyStoreMutation } = require("../helpers/store-inventory");
 const { inventoryEnabled } = require("../helpers/store-inventory");
 const { stockInput, createStoreProduct, addStoreListing } = require("../helpers/operator-products");
 const wallet = require("../helpers/participant-wallet");
+const accountManagement = require("../helpers/account-management");
 
 const handle = (action) => async (req, res) => {
   try { await action(req, res); }
@@ -39,7 +40,8 @@ function publicAccount(value, kind) {
   return {
     _id: value._id, kind, name: value.name, email: value.email, phone: value.phone,
     isCompanyOwned: value.isCompanyOwned, payoutsEnabled: value.payoutsEnabled,
-    approvalStatus: value.approvalStatus,
+    approvalStatus: value.approvalStatus, isSuspended: Boolean(value.isSuspended),
+    payoutEligibility: finance.payoutEligibility(value),
     depositPolicy: wallet.policy(value.depositPolicy), depositBlocked: Boolean(value.depositBlocked),
     financeFees: Object.fromEntries((kind === "store" ? ["products"] : ["delivery", "rides"]).map((category) =>
       [category, finance.allocation(0, value, category).fee])),
@@ -99,13 +101,35 @@ router.get("/admin/report", requireAdmin, handle(async (req, res) => {
 }));
 
 router.get("/admin/accounts", requireAdmin, handle(async (req, res) => {
-  const fields = "_id name email phone owner user isCompanyOwned payoutsEnabled financeFees commissionRate approvalStatus depositPolicy depositBlocked";
+  const fields = "_id name email phone owner user isCompanyOwned payoutsEnabled financeFees commissionRate approvalStatus isSuspended depositPolicy depositBlocked";
   const [stores, drivers] = await Promise.all([
     req.dbModels.Store.find({}).select(fields).populate("owner", "name email").sort({ name: 1 }).lean(),
     req.dbModels.Driver.find({}).select(fields).populate("user", "name email").sort({ name: 1 }).lean(),
   ]);
   const entry = (value, kind) => ({ ...publicAccount(value, kind), owner: value[kind === "store" ? "owner" : "user"] });
   res.json([...stores.map((value) => entry(value, "store")), ...drivers.map((value) => entry(value, "driver"))]);
+}));
+
+router.get("/accounts/:kind/:accountId/audit", requireAdmin, handle(async (req, res) => {
+  const participant = await account(req);
+  const events = await req.dbModels.AccountAudit.find({ kind: req.params.kind, account: participant._id })
+    .sort({ createdAt: -1, _id: -1 }).limit(200)
+    .populate({ path: "actor", select: "name email", transform: (actor, id) => actor || { _id: id } }).lean();
+  res.json({ events });
+}));
+
+router.put("/accounts/:kind/:accountId/access", requireAdmin, handle(async (req, res) => {
+  const participant = await account(req);
+  if (!["approve", "deny", "recover", "suspend", "reinstate"].includes(req.body.action)) {
+    throw finance.fail("Invalid account access action.");
+  }
+  if (req.params.kind === "driver" && req.body.action === "approve" &&
+      (!participant.user || !await req.dbModels.User.exists({ _id: participant.user }))) {
+    throw finance.fail("Driver account not found.", 404);
+  }
+  const updated = await accountManagement.change(req.dbModels, req.params.kind, participant._id,
+    req.auth.userId, req.body.action, req.body);
+  res.json({ account: publicAccount(updated, req.params.kind) });
 }));
 
 router.get("/admin/catalog", requireAdmin, handle(async (req, res) => {
@@ -248,10 +272,8 @@ router.put("/accounts/:kind/:accountId/settings", requireAdmin, handle(async (re
   }
   finance.validateFees(financeFees, req.params.kind);
   await finance.reconcileFinance(req.dbModels);
-  const Model = req.params.kind === "store" ? req.dbModels.Store : req.dbModels.Driver;
-  const updated = await Model.findOneAndUpdate({ _id: participant._id },
-    { $set: { isCompanyOwned, payoutsEnabled, financeFees }, $inc: { financeVersion: 1 } },
-    { new: true, runValidators: true });
+  const updated = await accountManagement.change(req.dbModels, req.params.kind, participant._id,
+    req.auth.userId, "settings", { isCompanyOwned, payoutsEnabled, financeFees });
   const userId = participant[req.params.kind === "store" ? "owner" : "user"];
   const notification = await sendPushToUser({ User: req.dbModels.User, userId,
     title: "Income settings updated", body: "Admin updated your ownership, platform fees or payout access. Open your income dashboard for details.",

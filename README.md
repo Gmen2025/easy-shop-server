@@ -266,6 +266,8 @@ header required):
 - `GET /admin/report`: separate ETB/USD rolling-period reports with owned income,
   independent platform fees/net income, service income and unallocated income.
 - `GET /admin/accounts`: stores and drivers; only safe account summary fields.
+  Account summaries include `payoutEligibility` (account-level `eligible` and
+  `reason`) separately from the admin's `payoutsEnabled` setting.
 - `GET /accounts/:kind/:accountId`: income, collected balances, fee settings,
   transactions, payouts, and store products/inventory. `kind` is `store` or
   `driver`; `me` resolves the signed-in account. Other IDs require ownership or
@@ -273,9 +275,27 @@ header required):
 - Admin `PUT /accounts/:kind/:accountId/settings`: `isCompanyOwned`,
   `payoutsEnabled`, `financeFees` (category to `{ type: "percent"|"fixed", value }`).
   Store categories: `products`; driver categories: `delivery`, `rides`.
+- Admin `PUT /accounts/:kind/:accountId/access`: `action` is `approve`, `deny`,
+  `recover`, `suspend`, or `reinstate`. Denial and suspension require a nonempty
+  `reason` (maximum 2000 characters); rejection reasons are visible only to admins.
+  The legacy store/driver denial and driver suspension endpoints also require
+  reasons, so deploy the backend and updated admin clients together. The account
+  directory access endpoint does not send the legacy driver approval email or push;
+  admins can use the separate notification action. Store suspension blocks new checkout assignments and payout requests
+  without cancelling existing orders or payments. Checkout with an assigned store
+  requires replica-set transactions, including when inventory management is disabled.
+  Reactivation does not change approval, payout settings, or deposit restrictions.
+- Admin `GET /accounts/:kind/:accountId/audit`: up to 200 most recent recorded
+  changes, including administrator, reason, and before/after ownership, approval,
+  suspension and payout access. History begins when this feature is deployed;
+  older changes cannot be reconstructed. Account changes and their audit records
+  are committed together using MongoDB transactions (replica set required).
 - `POST /accounts/:kind/:accountId/payouts`: `amount`, `currency`, `requestKey`.
   Owners create early requests; admin creates manual requests. Use a unique
   request key and reuse it for transport retries.
+  New requests and weekly queues require an approved, independent, non-suspended
+  account with payout access enabled. Balance and payment review remain separate.
+  Existing payouts and idempotent retries are not cancelled by eligibility changes.
 - Admin `GET /admin/payouts`, `POST /admin/payouts/batch-weekly`, and
   `PUT /admin/payouts/:payoutId`. Payment confirmation requires `status: "paid"`,
   a real `reference` and `confirmedTransferred: true`; rejection uses

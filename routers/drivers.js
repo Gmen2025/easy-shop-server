@@ -21,6 +21,8 @@ const { pendingCartPickups } = require("../helpers/cart-route");
 const { listAvailableDeliveries } = require("../service/availableDeliveries");
 const { driverAvailable } = require("../helpers/delivery-availability");
 const { assignDriverToOrder } = require("../service/dispatchService");
+const accountManagement = require("../helpers/account-management");
+const finance = require("../helpers/finance");
 
 router.post("/me/orders/:id/route", createDriverRouteHandler());
 
@@ -205,43 +207,31 @@ router.post("/admin/company-drivers", requireAdmin, async (req, res) => {
     const { Driver, User } = req.dbModels;
     const normalizedEmail = String(email).trim().toLowerCase();
 
-    let user = await User.findOne({ email: normalizedEmail });
-    if (user) {
-      user.isDriver = true;
-      user.role = "driver";
-    } else {
-      user = new User({
-        name,
-        email: normalizedEmail,
-        passwordHash: bcrypt.hashSync(password, 10),
-        phone,
-        isDriver: true,
-        role: "driver",
-        isEmailVerified: true,
-      });
-    }
-    await user.save();
-
-    const driver = await Driver.findOneAndUpdate(
-      { user: user._id },
-      {
-        $set: {
-          name,
-          email: normalizedEmail,
-          phone,
-          address: address || "",
-          vehicleType: vehicleType || "",
-          location: parsedPoint.value,
-          isCompanyOwned: true,
-          approvalStatus: "approved",
-          approvedAt: new Date(),
-          approvedBy: req.auth.userId,
-          isAvailable: true,
-        },
-        $setOnInsert: { user: user._id },
-      },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    );
+    await finance.reconcileFinance(req.dbModels);
+    const driver = await Driver.db.transaction(async (session) => {
+      let user = await User.findOne({ email: normalizedEmail }).session(session);
+      if (user) {
+        user.isDriver = true;
+        user.role = "driver";
+      } else {
+        user = new User({
+          name, email: normalizedEmail, passwordHash: bcrypt.hashSync(password, 10), phone,
+          isDriver: true, role: "driver", isEmailVerified: true,
+        });
+      }
+      await user.save({ session });
+      const existing = await Driver.findOne({ user: user._id }).session(session);
+      const before = existing ? accountManagement.snapshot(existing) : {};
+      const updated = await Driver.findOneAndUpdate({ user: user._id }, {
+        $set: { name, email: normalizedEmail, phone, address: address || "", vehicleType: vehicleType || "",
+          location: parsedPoint.value, isCompanyOwned: true, approvalStatus: "approved",
+          approvedAt: new Date(), approvedBy: req.auth.userId, isAvailable: !existing?.isSuspended && !existing?.depositBlocked },
+        $setOnInsert: { user: user._id }, $inc: { financeVersion: 1 },
+      }, { new: true, upsert: true, setDefaultsOnInsert: true, session });
+      await req.dbModels.AccountAudit.create([{ kind: "driver", account: updated._id, actor: req.auth.userId,
+        action: existing ? "company-conversion" : "create", before, after: accountManagement.snapshot(updated) }], { session });
+      return updated;
+    });
 
     return res.status(201).json({ success: true, message: "Company driver created.", driver });
   } catch (error) {
@@ -395,11 +385,7 @@ router.put("/:id/approve", requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: "Driver account not found." });
     }
 
-    driver.approvalStatus = "approved";
-    driver.approvedAt = new Date();
-    driver.approvedBy = req.auth.userId;
-    driver.isAvailable = true;
-    await driver.save();
+    driver = await accountManagement.change(getModelsForDb(targetDb), "driver", driver._id, req.auth.userId, "approve");
 
     await Promise.allSettled([
       sendPushToUser({
@@ -428,7 +414,7 @@ router.put("/:id/approve", requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error("Driver approval error:", error);
-    return res.status(500).json({ success: false, message: "Unable to approve the driver right now." });
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to approve the driver right now." });
   }
 });
 
@@ -464,12 +450,8 @@ router.put("/:id/:action(deny|recover)", requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, message: "Driver not found." });
     }
 
-    const status = req.params.action === "deny" ? "denied" : "pending";
-    driver.approvalStatus = status;
-    driver.isAvailable = false;
-    driver.approvedAt = null;
-    driver.approvedBy = null;
-    await driver.save();
+    driver = await accountManagement.change(getModelsForDb(targetDb), "driver", driver._id,
+      req.auth.userId, req.params.action, req.body);
 
     return res.json({
       success: true,
@@ -479,7 +461,7 @@ router.put("/:id/:action(deny|recover)", requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error("Driver access update error:", error);
-    return res.status(500).json({ success: false, message: "Unable to update driver access right now." });
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to update driver access right now." });
   }
 });
 
@@ -905,18 +887,12 @@ router.put("/:id/suspend", requireAdmin, async (req, res) => {
     }
 
     const { Driver, User } = req.dbModels;
-    const driver = await Driver.findById(req.params.id);
+    let driver = await Driver.findById(req.params.id);
     if (!driver) {
       return res.status(404).json({ success: false, message: "Driver not found." });
     }
 
-    driver.isSuspended = true;
-    driver.autoSuspended = false;
-    driver.suspensionReason = String(req.body?.reason || "Suspended by admin.");
-    driver.suspendedAt = new Date();
-    driver.suspendedBy = req.auth.userId;
-    driver.isAvailable = false;
-    await driver.save();
+    driver = await accountManagement.change(req.dbModels, "driver", driver._id, req.auth.userId, "suspend", req.body);
 
     await sendPushToUser({
       User,
@@ -929,7 +905,7 @@ router.put("/:id/suspend", requireAdmin, async (req, res) => {
     return res.status(200).json({ success: true, driver });
   } catch (error) {
     console.error("Driver suspend error:", error);
-    return res.status(500).json({ success: false, message: "Unable to suspend driver right now." });
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to suspend driver right now." });
   }
 });
 
@@ -941,32 +917,25 @@ router.put("/:id/reinstate", requireAdmin, async (req, res) => {
     }
 
     const { Driver, User } = req.dbModels;
-    const driver = await Driver.findById(req.params.id);
+    let driver = await Driver.findById(req.params.id);
     if (!driver) {
       return res.status(404).json({ success: false, message: "Driver not found." });
     }
 
-    driver.isSuspended = false;
-    driver.autoSuspended = false;
-    driver.suspensionReason = "";
-    driver.suspendedAt = null;
-    driver.suspendedBy = null;
-    driver.lowBalanceNotifiedAt = null;
-    driver.isAvailable = true;
-    await driver.save();
+    driver = await accountManagement.change(req.dbModels, "driver", driver._id, req.auth.userId, "reinstate");
 
     await sendPushToUser({
       User,
       userId: driver.user,
       title: "You're back online",
-      body: "An admin has reinstated your account. You are now live and ready for business.",
+      body: "An admin has removed your suspension. Approval and deposit requirements still apply.",
       data: { type: "driver_reinstated", driverId: String(driver._id) },
     });
 
     return res.status(200).json({ success: true, driver });
   } catch (error) {
     console.error("Driver reinstate error:", error);
-    return res.status(500).json({ success: false, message: "Unable to reinstate driver right now." });
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : "Unable to reinstate driver right now." });
   }
 });
 

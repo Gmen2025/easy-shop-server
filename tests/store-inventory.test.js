@@ -39,13 +39,15 @@ function fixture() {
   const models = {
     SiteSetting: { findOne: () => query({ inventoryConfig: { enabled: true, defaultStoreId: id(3) } }) },
     Store: {
-      updateOne: async () => ({ modifiedCount: 1 }),
+      updateOne: async (filter) => ({ modifiedCount: stores.some((store) =>
+        store._id === String(filter._id) && (!filter.isSuspended || !store.isSuspended)) ? 1 : 0 }),
       find: (filter) => query(stores.filter((store) =>
         (!filter._id?.$nin?.includes(store._id)) &&
         (!filter._id?.$in || filter._id.$in.includes(store._id)) &&
         (!filter.$or || filter.$or.some((rule) => rule.isOpen && store.isOpen !== false ||
           rule._id === store._id || rule.parentStore && rule.parentStore === store.parentStore)) &&
-        store.approvalStatus === "approved" && (store.isOpen !== false || filter.$or?.some((rule) => rule._id === store._id)))),
+        store.approvalStatus === "approved" && (!filter.isSuspended || !store.isSuspended) &&
+        (store.isOpen !== false || filter.$or?.some((rule) => rule._id === store._id)))),
       findById: (storeId) => query(stores.find((store) => store._id === String(storeId))),
     },
     StoreInventory: {
@@ -128,6 +130,23 @@ test("storefront orders use only that store family and select the nearest matchi
   stores[1].parentStore = id(1);
   const result = await eligibleStores(models, [line], { customerLocation: { coordinates: [0.02, 0] }, storefrontId: id(1) });
   assert.deepEqual(result.map((store) => store._id), [id(2), id(1)]);
+});
+
+test("suspension excludes stores from new checkout selection and reservations", async () => {
+  const { models, stores } = fixture();
+  stores[0].isSuspended = true;
+  assert.ok(!(await eligibleStores(models, [line], { customerLocation: location })).some((store) => store._id === id(1)));
+  await assert.rejects(eligibleStores(models, [line], { customerLocation: location, storefrontId: id(1) }), /suspended/);
+  await assert.rejects(reserve(models, id(1), [line], {}), /no longer available/);
+});
+
+test("a suspended store can still accept an order reserved before suspension", async () => {
+  const { models, stores, order, stocks } = fixture();
+  stores[0].isSuspended = true;
+  stocks[0].reserved = 2;
+  await reroute(models, order._id, { storeId: id(1), decision: "accept" });
+  assert.equal(order.fulfillmentStatus, "accepted");
+  assert.equal(stocks[0].reserved, 2);
 });
 
 test("reservations use available stock and abort the complete cart when any line fails", async () => {

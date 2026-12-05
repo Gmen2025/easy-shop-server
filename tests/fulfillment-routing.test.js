@@ -28,8 +28,8 @@ function store(id, longitude, company = false, overrides = {}) {
 
 function storeModel(stores) {
   return { find: (filter) => {
-    assert.deepEqual(filter, { approvalStatus: "approved", isOpen: { $ne: false }, depositBlocked: { $ne: true } });
-    return query(stores.filter((entry) => entry.approvalStatus === "approved" && entry.isOpen !== false && !entry.depositBlocked));
+    assert.deepEqual(filter, { approvalStatus: "approved", isOpen: { $ne: false }, isSuspended: { $ne: true }, depositBlocked: { $ne: true } });
+    return query(stores.filter((entry) => entry.approvalStatus === "approved" && entry.isOpen !== false && !entry.isSuspended && !entry.depositBlocked));
   } };
 }
 
@@ -51,6 +51,11 @@ test("outside the 10 km partner radius, nearest company wins without a radius li
   });
   assert.equal(assigned._id, "nearest-company");
   assert.ok(distanceMeters([0, 0], assigned.location.coordinates) > 10000);
+});
+
+test("suspended stores cannot receive new pickup assignments", async () => {
+  const Store = storeModel([store("suspended", 0, false, { isSuspended: true }), store("active", 0.01)]);
+  assert.equal((await resolvePickupStore(Store, { customerLocation: { coordinates: [0, 0] }, preferredStoreId: "suspended" }))._id, "active");
 });
 
 test("company fallback uses the preferred or stable available store when proximity cannot be ranked", async () => {
@@ -1066,7 +1071,9 @@ test("checkout persists the company pickup and GeoJSON coordinates instead of an
     async save() { savedOrder = this; return this; }
     async populate() { return this; }
   }
-  const Store = { ...storeModel(stores), findById: (id) => query(stores.find((entry) => String(entry._id) === String(id))) };
+  Order.db = { transaction: (action) => action({}) };
+  const Store = { ...storeModel(stores), findById: (id) => query(stores.find((entry) => String(entry._id) === String(id))),
+    updateOne: async (filter) => ({ modifiedCount: stores.some((entry) => String(entry._id) === String(filter._id) && !entry.isSuspended) ? 1 : 0 }) };
   const req = {
     auth: { userId: "customer" }, app: { get: () => null },
     body: {
@@ -1108,4 +1115,12 @@ test("checkout persists the company pickup and GeoJSON coordinates instead of an
   // EXPRESS is a future business-day window, so it waits as scheduled instead of routing immediately.
   assert.equal(savedOrder.dispatchStatus, "scheduled");
   assert.equal(savedItemCount, 2);
+
+  req.dbModels.Store = { ...Store, updateOne: async () => ({ modifiedCount: 0 }) };
+  savedOrder = null;
+  savedItemCount = 0;
+  await route.stack.at(-1).handle(req, res);
+  assert.equal(res.statusCode, 409);
+  assert.equal(savedOrder, null);
+  assert.equal(savedItemCount, 0);
 });
